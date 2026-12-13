@@ -1,0 +1,114 @@
+name: seal-build
+
+# log4j 1.2.17 has no upstream GitHub Actions CI. This workflow follows the
+# project's own build (INSTALL: "mvn package"): Maven compiles the jar with
+# -source/-target 1.4, and the test phase runs the Ant suite in tests/build.xml
+# (target runAll) through the pom's maven-antrun "runAll" execution.
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "tests/build.xml target to run instead of runAll (e.g. SocketServer); empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      MAVEN_VERSION: 3.6.3
+      MAVEN_OPTS: -Dhttps.protocols=TLSv1.2 -Xmx1g
+    steps:
+      - uses: actions/checkout@v4
+
+      # Java 7 is the newest JDK Maven 3.6 and these 2010-era plugins run on;
+      # it still compiles -target 1.4 bytecode like the release (built on 1.6).
+      # setup-java's zulu distribution no longer lists Java 7, so the last
+      # Zulu 7 build is fetched from Azul's CDN and installed as a jdkfile.
+      - name: Cache Zulu 7 JDK
+        id: jdk-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/jdk-dl
+          key: ${{ runner.os }}-zulu7.56.0.11-ca-jdk7.0.352
+
+      - name: Download Zulu 7 JDK
+        if: steps.jdk-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/jdk-dl"
+          curl -fsSL -o "$RUNNER_TEMP/jdk-dl/zulu7.tar.gz" https://cdn.azul.com/zulu/bin/zulu7.56.0.11-ca-jdk7.0.352-linux_x64.tar.gz
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: jdkfile
+          jdkFile: ${{ runner.temp }}/jdk-dl/zulu7.tar.gz
+          java-version: "7.0.352"
+          architecture: x64
+          cache: maven
+
+      - name: Cache Maven distribution
+        id: mvn-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/apache-maven-${{ env.MAVEN_VERSION }}
+          key: ${{ runner.os }}-apache-maven-${{ env.MAVEN_VERSION }}
+
+      - name: Install Maven ${{ env.MAVEN_VERSION }}
+        if: steps.mvn-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz | tar -xz -C ~
+
+      - name: Put Maven on PATH
+        run: |
+          echo "$HOME/apache-maven-${MAVEN_VERSION}/bin" >> "$GITHUB_PATH"
+
+      - name: Show toolchain
+        run: |
+          java -version
+          mvn -v
+
+      # Site generation (bound to package), javadoc and the distribution
+      # assembly produce no part of the published jar, so they are skipped.
+      - name: Build and test
+        run: |
+          set -o pipefail
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            TARGET="${{ inputs.test-filter }}"
+          else
+            TARGET=runAll
+          fi
+          mvn -B -e clean package \
+            -Dmaven.site.skip=true \
+            -Dmaven.javadoc.skip=true \
+            -Dassembly.skipAssembly=true \
+            -Dlog4j.test.target="$TARGET" 2>&1 | tee build.log
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: log4j-jar
+          path: target/log4j-1.2.17.jar
+          if-no-files-found: error
+
+      - name: Test summary
+        if: always() && hashFiles('build.log') != ''
+        run: |
+          awk '
+            /\[junit\] (Running|Testsuite:) / { name=$NF; next }
+            /\[junit\] Tests run: / && name != "" {
+              line=$0; sub(/.*Tests run: /, "", line)
+              split(line, p, /, /)
+              r=p[1]; f=p[2]; e=p[3]
+              sub(/Failures: /, "", f); sub(/Errors: /, "", e)
+              run[name]=r+0; fail[name]=f+0; err[name]=e+0
+              name=""
+            }
+            END {
+              n=0; tr=0; tf=0; te=0
+              for (s in run) {
+                printf "SUITE %-60s run=%d failures=%d errors=%d\n", s, run[s], fail[s], err[s]
+                n++; tr+=run[s]; tf+=fail[s]; te+=err[s]
+              }
+              printf "TEST SUMMARY: %d suites, %d tests run, %d passed, %d failures, %d errors, 0 skipped (JUnit 3.8 has no skip mechanism)\n", n, tr, tr-tf-te, tf, te
+            }' build.log
