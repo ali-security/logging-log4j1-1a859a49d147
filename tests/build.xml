@@ -175,7 +175,8 @@
                                      CyclicBuffer, OR,
                                      LevelMatchFilter, PatternParser, 
                                      ErrorHandler,Rewrite, JNDIUtil,
-                                     JMSAppender, HardenedObjectInputStream"/>
+                                     JMSAppender, HardenedObjectInputStream,
+                                     NTEventLogAppenderDllPath"/>
 
   <!-- ================================================================= -->
   <!-- Longer unit tests                                                 -->
@@ -487,6 +488,17 @@
       <classpath refid="tests.classpath"/>
       <formatter type="plain" usefile="false"/>
       <test name="org.apache.log4j.nt.NTEventLogAppenderTest" />
+    </junit>
+  </target>
+
+  <!-- java.library.path is the directory the test plants rogue DLLs in -->
+  <target name="NTEventLogAppenderDllPath" depends="build">
+    <junit printsummary="yes" fork="yes"
+        haltonfailure="${haltonfailure}" dir="${basedir}">
+      <classpath refid="tests.classpath"/>
+      <sysproperty key="java.library.path" value="${basedir}/output/ntdll"/>
+      <formatter type="plain" usefile="false"/>
+      <test name="org.apache.log4j.nt.NTEventLogAppenderDllPathTest" />
     </junit>
   </target>
 
