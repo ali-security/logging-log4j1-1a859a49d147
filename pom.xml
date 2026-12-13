@@ -545,6 +545,12 @@ target platform and specify -Dntdll_target=msbuild on the mvn command line.
       <version>1.0</version>
       <optional>true</optional>
     </dependency>
+    <dependency>
+      <groupId>com.h2database</groupId>
+      <artifactId>h2</artifactId>
+      <version>1.4.200</version>
+      <scope>test</scope>
+    </dependency>
  </dependencies>
   <reporting>
     <excludeDefaults>true</excludeDefaults>

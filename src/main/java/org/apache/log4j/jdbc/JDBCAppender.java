@@ -18,6 +18,7 @@ package org.apache.log4j.jdbc;
 
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
@@ -49,8 +50,17 @@ import org.apache.log4j.spi.LoggingEvent;
   conversion patterns in <code>PatternLayout</code> can be used
   inside of the statement.  (see the test cases for examples)
 
-  <p>Overriding the {@link #getLogStatement} method allows more
-  explicit control of the statement used for logging.
+  <p><b>The statement is executed as a
+  {@link java.sql.PreparedStatement PreparedStatement}</b>: every
+  single quoted literal holding conversion patterns, such as
+  <code>'%m'</code>, is turned into a bind variable whose value is the
+  formatted pattern, so logged data can no longer alter the SQL
+  (CVE-2022-23305). Note that the table column types are restricted to
+  those types compatible with Java's String. Only
+  <code>org.apache.log4j.PatternLayout</code> is supported as layout.
+
+  <p>The {@link #getLogStatement} method is no longer used to build
+  the statement used for logging.
 
   <p>For use as a base class:
 
@@ -66,9 +76,9 @@ import org.apache.log4j.spi.LoggingEvent;
      generated.  Typically this would return the connection to the
      pool it came from.
 
-     <li>Override <code>getLogStatement(LoggingEvent event)</code> to
-     produce specialized or dynamic statements. The default uses the
-     sql option value.
+     <li><code>getLogStatement(LoggingEvent event)</code> is no longer
+     called by <code>flushBuffer()</code>, which binds the formatted
+     patterns of the sql option value instead.
 
     </ul>
 
@@ -77,6 +87,10 @@ import org.apache.log4j.spi.LoggingEvent;
 */
 public class JDBCAppender extends org.apache.log4j.AppenderSkeleton
     implements org.apache.log4j.Appender {
+
+  private static final IllegalArgumentException ILLEGAL_PATTERN_FOR_SECURE_EXEC =
+    new IllegalArgumentException(
+      "Only org.apache.log4j.PatternLayout is supported for now due to CVE-2022-23305");
 
   /**
    * URL of the DB for default connection handling
@@ -112,6 +126,13 @@ public class JDBCAppender extends org.apache.log4j.AppenderSkeleton
    * Also see PatternLayout.
    */
   protected String sqlStatement = "";
+
+  /**
+   * Translates the conversion pattern of the layout into a
+   * parameterized statement and binds its values.
+   */
+  private final JdbcPatternParser preparedStatementParser =
+    new JdbcPatternParser();
 
   /**
    * size of LoggingEvent buffer before writting to the database.
@@ -193,6 +214,9 @@ public class JDBCAppender extends org.apache.log4j.AppenderSkeleton
    * Overriding this provides direct access to the LoggingEvent
    * when constructing the logging statement.
    *
+   * <p><b>{@link #flushBuffer} no longer uses this method</b>: a
+   * statement built from the formatted event is open to SQL injection
+   * (CVE-2022-23305).
    */
   protected String getLogStatement(LoggingEvent event) {
     return getLayout().format(event);
@@ -273,34 +297,76 @@ public class JDBCAppender extends org.apache.log4j.AppenderSkeleton
   }
 
   /**
-   * loops through the buffer of LoggingEvents, gets a
-   * sql string from getLogStatement() and sends it to execute().
+   * loops through the buffer of LoggingEvents and inserts each of
+   * them with a {@link PreparedStatement} built from the sql option
+   * value, binding the formatted patterns as statement parameters.
    * Errors are sent to the errorHandler.
    *
-   * If a statement fails the LoggingEvent stays in the buffer!
+   * Events are removed from the buffer even if their statement fails.
    */
   public void flushBuffer() {
+    if (buffer.isEmpty()) {
+      return;
+    }
     //Do the actual logging
     removes.ensureCapacity(buffer.size());
-    for (Iterator i = buffer.iterator(); i.hasNext();) {
-      LoggingEvent logEvent = (LoggingEvent)i.next();
-      try {
-	    String sql = getLogStatement(logEvent);
-	    execute(sql);
-      }
-      catch (SQLException e) {
-	    errorHandler.error("Failed to excute sql", e,
-			   ErrorCode.FLUSH_FAILURE);
-      } finally {
-        removes.add(logEvent);
-      }
-    }
-    
+    removes.addAll(buffer);
+    flushBufferSecure();
+
     // remove from the buffer any events that were reported
     buffer.removeAll(removes);
-    
+
     // clear the buffer of reported events
     removes.clear();
+  }
+
+  /**
+   * Inserts the events held in <code>removes</code> without ever
+   * placing logged data into the SQL text, see CVE-2022-23305.
+   */
+  private void flushBufferSecure() {
+    String pattern = null;
+    if (layout != null && layout.getClass() == PatternLayout.class) {
+      pattern = ((PatternLayout) layout).getConversionPattern();
+    }
+    if (pattern == null) {
+      errorHandler.error("Failed to convert pattern " + layout + " to SQL",
+                         ILLEGAL_PATTERN_FOR_SECURE_EXEC,
+                         ErrorCode.MISSING_LAYOUT);
+      return;
+    }
+    preparedStatementParser.setPattern(pattern);
+
+    Connection con = null;
+    try {
+      con = getConnection();
+      PreparedStatement ps =
+        con.prepareStatement(preparedStatementParser.getParameterizedSql());
+      try {
+        for (Iterator i = removes.iterator(); i.hasNext();) {
+          LoggingEvent logEvent = (LoggingEvent) i.next();
+          try {
+            preparedStatementParser.setParameters(ps, logEvent);
+            ps.executeUpdate();
+          } catch (SQLException e) {
+            errorHandler.error("Failed to excute sql", e,
+                               ErrorCode.FLUSH_FAILURE);
+          }
+        }
+      } finally {
+        try {
+          ps.close();
+        } catch (SQLException ignored) {
+        }
+      }
+    } catch (SQLException e) {
+      errorHandler.error("Failed to append messages sql", e,
+                         ErrorCode.FLUSH_FAILURE);
+    } finally {
+      if (con != null) {
+        closeConnection(con);
+      }
+    }
   }
 
 
